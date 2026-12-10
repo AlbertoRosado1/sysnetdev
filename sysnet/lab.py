@@ -625,7 +625,7 @@ class SYSNetMPI(SYSNet):
     def run(self):
         """
         Run SYSNet with parallelization using MPI.
-        Each rank handles a chain.
+        Each rank handles a contiguous range of fold–chain pairs.
         """
         if self.config.do_rfe:
             if self.rank == self.mpiroot:
@@ -642,12 +642,20 @@ class SYSNetMPI(SYSNet):
         if self.rank == self.mpiroot:
             self.logger.info(f'[Rank {self.rank}] Working on tasks {tasks_list[start:stop+1]}')
         temp_collector = {}
+        loaded_partition = None
         for taski in tasks_list[start:stop+1]:
             partition_id = taski // self.config.nchains
             chain_id = taski % self.config.nchains
     
-            axes = self.axes_for_partition(partition_id)
-            nn_structure = self.get_structure(len(axes))
+            # Adjacent chains in a fold can reuse its normalized data and loaders.
+            if partition_id != loaded_partition:
+                axes = self.axes_for_partition(partition_id)
+                nn_structure = self.get_structure(len(axes))
+                dataloaders = self.ld.load_data(batch_size=self.config.batch_size,
+                                                partition_id=partition_id,
+                                                normalization=self.config.normalization,
+                                                axes=axes)
+                loaded_partition = partition_id
 
             # initialize collectors
             self.collector = src.SYSNetCollector()
@@ -655,16 +663,10 @@ class SYSNetMPI(SYSNet):
             if self.rank == self.mpiroot:
                 self.logger.info(f'[Rank {self.rank}] Processing partition {partition_id}, chain {chain_id}, structure {nn_structure}')
     
-            dataloaders = self.ld.load_data(batch_size=self.config.batch_size,
-                                            partition_id=partition_id,
-                                            normalization=self.config.normalization,
-                                            axes=axes)
-    
             self.tune_hyperparams(dataloaders, nn_structure, partition_id)
             self.train_and_eval_chains(dataloaders, nn_structure, partition_id, chain_id)
             temp_collector.update({f'{partition_id}_{chain_id}': self.collector}) # label collectors
         
-        self.mpicomm.Barrier()
         self.collectors = self.mpicomm.gather(temp_collector, root=self.mpiroot)
         
         if not self.config.no_eval and self.rank == self.mpiroot:
@@ -674,16 +676,17 @@ class SYSNetMPI(SYSNet):
             collectors_dict = {}
             for dicti in self.collectors: collectors_dict.update(dicti)
 
-            hpix,pred = [],[]
+            combined = src.SYSNetCollector()
             for pid in range(num_partitions):
-                pred_list = [] 
-                for chid in range(self.config.nchains):
-                    collector = collectors_dict[f'{pid}_{chid}']
-                    pred_list.append(collector.pred[0])
-                hpix.append(collector.hpix[0])
-                pred.append(torch.cat(pred_list, 1))
-               
-            self.collector.save_collectors([hpix,pred], self.weights_path, self.metrics_path)
+                fold = [collectors_dict[f'{pid}_{chid}']
+                        for chid in range(self.config.nchains)]
+                combined.hpix.append(fold[0].hpix[0])
+                combined.pred.append(torch.cat([chain.pred[0] for chain in fold], 1))
+                combined.base_losses.append(fold[0].base_losses[0])
+                for sample, losses in combined.losses.items():
+                    losses.append([chain.losses[sample][0][0] for chain in fold])
+
+            combined.save(self.weights_path, self.metrics_path)
             if self.config.do_tar:
                 self.tar_models(self.config.output_path)
     
@@ -696,7 +699,10 @@ class SYSNetMPI(SYSNet):
         seed = seeds[chain_id] + 1000
 
         self.collector.start()
-        base_losses = self.get_base_losses(dataloaders)
+        # Baseline batches must have the same order regardless of rank assignment.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(__global_seed__)
+            base_losses = self.get_base_losses(dataloaders)
 
         self.logger.info(f'[Rank {self.rank}] Training with seed {seed} for partition {partition_id}, chain {chain_id}')
         train_val_losses = self.train(dataloaders, nn_structure, seed, partition_id)
