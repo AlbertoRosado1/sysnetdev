@@ -6,8 +6,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from sysnet.sources.io import MyDataSet
+from sysnet.sources.io import MyDataLoader, MyDataSet
 from sysnet.sources.models import DNNPoisson
+from sysnet.sources.train import evaluate, train
 
 try:
     from sysnet.sources.train_jax import (
@@ -21,6 +22,102 @@ except ImportError as exc:
 
 @unittest.skipIf(JAXTrainer is None, 'requires the JAX extra')
 class TestJAXBackend(unittest.TestCase):
+    def test_shared_loader_preserves_samples_and_model_outputs(self):
+        dtype = [('features', 'f4', (2,)), ('label', 'f4'),
+                 ('hpix', 'i8'), ('fracgood', 'f4')]
+        loss_fn = torch.nn.PoissonNLLLoss(log_input=False, reduction='none')
+        torch_config = {'device': 'cpu', 'l1_alpha': -1}
+        lr = 1e-3
+        for train_size, batch_size, expected_sizes in (
+            (6, 4, [4, 2]), (9, 4, [4, 3, 2]), (5, 2, [2, 3]),
+        ):
+            with self.subTest(train_size=train_size, batch_size=batch_size):
+                splits = []
+                for offset, size in enumerate((train_size, batch_size + 1, batch_size + 1)):
+                    split = np.zeros(size, dtype=dtype)
+                    rows = np.arange(size)
+                    split['features'] = np.column_stack((rows, rows % 3))
+                    split['label'] = rows % 3 + 1
+                    split['hpix'] = rows + 100 * offset
+                    split['fracgood'] = 1
+                    splits.append(split)
+                source = MyDataLoader.__new__(MyDataLoader)
+                source.do_kfold = False
+                source.df_split = splits
+                loaders = source.load_data(batch_size=batch_size)
+                legacy = {'stats': loaders['stats']}
+                dropped = train_size % batch_size == 1
+                for name, split in zip(('train', 'valid', 'test'), splits):
+                    loader = loaders[name]
+                    legacy[name] = torch.utils.data.DataLoader(
+                        loader.dataset, batch_size=batch_size, shuffle=name != 'test',
+                        drop_last=dropped,
+                    )
+                    for batches in (loader, _batched_loader(loader)):
+                        torch.manual_seed(81)
+                        pixels = [np.asarray(batch[-1]) for batch in batches]
+                        sizes = expected_sizes if name == 'train' else [batch_size, 1]
+                        self.assertEqual([len(batch) for batch in pixels], sizes)
+                        self.assertEqual(len(batches), len(sizes))
+                        np.testing.assert_array_equal(np.sort(np.concatenate(pixels)), split['hpix'])
+                        reference = torch.utils.data.DataLoader(
+                            loader.dataset, batch_size=batch_size, shuffle=name != 'test',
+                        )
+                        torch.manual_seed(81)
+                        reference_pixels = np.concatenate([batch[-1] for batch in reference])
+                        np.testing.assert_array_equal(np.concatenate(pixels), reference_pixels)
+
+                trainer = self._trainer(batch_size=batch_size, learning_rate=lr, scheduler='none')
+                torch_outputs, jax_outputs = [], []
+                with TemporaryDirectory() as directory:
+                    for label, current in (('before', legacy), ('after', loaders)):
+                        model = DNNPoisson(2, 3, input_dim=2, seed=42)
+                        _, pixels, prediction = evaluate(
+                            model, loss_fn, current['test'], torch_config, return_ypred=True,
+                        )
+                        params, stats = _initial_state(model)
+                        _, jax_pixels, jax_prediction = trainer._evaluate(
+                            params, stats, current['test'], collect_predictions=True,
+                        )
+                        np.testing.assert_array_equal(jax_pixels, pixels)
+                        np.testing.assert_allclose(jax_prediction, prediction, rtol=1e-5, atol=1e-6)
+                        if label == 'before':
+                            old_pixels, old_prediction = pixels, prediction
+                            old_jax_prediction = jax_prediction
+                        else:
+                            np.testing.assert_array_equal(pixels[:len(old_pixels)], old_pixels)
+                            np.testing.assert_array_equal(prediction[:len(old_pixels)], old_prediction)
+                            np.testing.assert_array_equal(jax_prediction[:len(old_pixels)], old_jax_prediction)
+
+                        torch.manual_seed(81)
+                        path = Path(directory) / f'{label}.npz'
+                        jax_losses = trainer.train(model, current, path)
+                        jax_test = trainer.evaluate_checkpoint(current['test'], path, num_layers=2)
+                        jax_outputs.append((*jax_losses, *jax_test))
+
+                        torch.manual_seed(81)
+                        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0)
+                        train_loss = train(model, optimizer, loss_fn, current['train'], torch_config, 0)
+                        valid_loss, = evaluate(model, loss_fn, current['valid'], torch_config)
+                        test = evaluate(model, loss_fn, current['test'], torch_config, return_ypred=True)
+                        torch_outputs.append((train_loss, valid_loss, *test))
+
+                        np.testing.assert_array_equal(jax_test[1], test[1])
+                        self.assertTrue(np.isfinite(jax_test[2]).all())
+                        self.assertTrue(torch.isfinite(test[2]).all())
+                        self.assertTrue(np.isfinite([train_loss, valid_loss, test[0], jax_test[0]]).all())
+
+                if not dropped:
+                    for before, after in zip(*torch_outputs):
+                        np.testing.assert_array_equal(before, after)
+                    for before, after in zip(*jax_outputs):
+                        np.testing.assert_array_equal(before, after)
+                else:
+                    for before, after in (torch_outputs, jax_outputs):
+                        old_prediction, prediction = before[-1], after[-1]
+                        self.assertEqual(len(prediction), batch_size + 1)
+                        self.assertFalse(np.allclose(old_prediction, prediction[:len(old_prediction)]))
+
     def test_array_batches_preserve_sample_order_and_types(self):
         data = MyDataSet(
             np.arange(14, dtype=np.float32).reshape(7, 2),

@@ -4,10 +4,11 @@ import os
 import logging
 import json
 from json import JSONEncoder
+from itertools import islice
 import yaml
 
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import BatchSampler, Dataset, DataLoader, RandomSampler
 
 import fitsio as ft
 import numpy as np
@@ -247,6 +248,32 @@ def check_io(input_path, output_path):
         raise RuntimeError(f'{output_dir} does not exist')
 
 
+class _TrainingBatchSampler(BatchSampler):
+    """Keep a singleton tail by rebalancing it with the preceding batch."""
+
+    def __iter__(self):
+        batches = super().__iter__()
+        full_batches, remainder = divmod(len(self.sampler), self.batch_size)
+        if remainder != 1:
+            yield from batches
+            return
+
+        yield from islice(batches, full_batches - 1)
+        previous = next(batches)
+        tail = next(batches)
+        if self.batch_size == 2:
+            yield previous + tail
+        else:
+            yield previous[:-1]
+            yield previous[-1:] + tail
+
+    def __len__(self):
+        full_batches, remainder = divmod(len(self.sampler), self.batch_size)
+        if self.batch_size == 2 and remainder == 1:
+            return full_batches
+        return super().__len__()
+
+
 class MyDataLoader:
 
     logger = logging.getLogger()
@@ -297,6 +324,12 @@ class MyDataLoader:
         else:
             train, valid, test = self.df_split
 
+        if batch_size != -1:
+            if batch_size < 2:
+                raise ValueError('Training batch size must be at least 2.')
+            if len(train) < 2:
+                raise ValueError('The training split must contain at least 2 samples.')
+
         if normalization == 'z-score':
             # Z-score normalization
             stats = {
@@ -327,24 +360,18 @@ class MyDataLoader:
         if batch_size==-1:
             datasets['stats'] = stats
             return datasets#, stats
-        else:
-            # Drop the last batch if it has only a single data point in the training fold. 
-            # This is an ugly fix. It might be better to just change the choice of batch size.
-            drop_last = False
-            if int(train.y.size)%batch_size == 1: 
-                self.logger.info(f'Dropping last batch because {int(train.y.size)}%{batch_size} = {int(train.y.size)%batch_size}.')
-                drop_last = True
-            shuffle_kw = dict(train=True, valid=True, test=False)
-            dataloaders = {
-                s: DataLoader(datasets[s],
-                              batch_size=batch_size,
-                              shuffle=shuffle_kw[s],
-                              drop_last=drop_last, #https://discuss.pytorch.org/t/error-expected-more-than-1-value-per-channel-when-training/26274/4
-                              num_workers=0) # it was 0
-                for s in ['train', 'valid', 'test']
-            }
-            dataloaders['stats'] = stats
-            return dataloaders#, stats
+
+        train_dataset = datasets['train']
+        train_batches = _TrainingBatchSampler(
+            RandomSampler(train_dataset), batch_size, drop_last=False,
+        )
+        dataloaders = {
+            'train': DataLoader(train_dataset, batch_sampler=train_batches),
+            'valid': DataLoader(datasets['valid'], batch_size=batch_size, shuffle=True),
+            'test': DataLoader(datasets['test'], batch_size=batch_size),
+        }
+        dataloaders['stats'] = stats
+        return dataloaders
 
     def __read_npy(self, npy_file):
         ''' old npy file i.e., already split into 5 folds
