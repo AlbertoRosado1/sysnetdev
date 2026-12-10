@@ -538,53 +538,38 @@ class SYSNet:
         src.tar_models(path_models, model_fmt='model_*_*', tarfile_name='models.tar.gz')
 
         
-class SYSNetSnapshot(SYSNet):
-    def _init_jax_trainer(self, local_rank=0):
-        if getattr(self.config, 'backend', 'torch') == 'jax':
-            raise ValueError('The JAX backend does not support snapshot ensembles.')
-        return super()._init_jax_trainer(local_rank)
+class _SnapshotEnsemble:
+    def run(self):
+        if self.jax_trainer and not self.config.no_eval:
+            if not self.jax_trainer.snapshot_paths('best.npz'):
+                raise ValueError(
+                    'JAX snapshot evaluation requires --snapshot_ensemble, a cosine '
+                    'scheduler, and enough epochs to complete a cycle.'
+                )
+        return super().run()
 
-    def __init__(self, *arrays, **kwargs):
-        super(SYSNetSnapshot, self).__init__(*arrays, **kwargs)
-    
     def evaluate(self, dataloader, nn_structure, restore_path):
-        """
-        Evaluates an ensemble trained neural network on the test set
+        """Evaluate each snapshot and return one prediction column per checkpoint."""
+        if self.jax_trainer:
+            snapshots = self.jax_trainer.snapshot_paths(restore_path).values()
+        else:
+            snapshots = glob(os.path.join(os.path.dirname(restore_path), 'snapshot_*.pth.tar'))
 
-        parameters
-        ----------
-        dataloader :
-        nn_structure : (tuple of int)
-            i.e., (# layers, # units, # features, 1)
-        restore_path : (str)
-            path to the file to restore the weights from
-
-
-        returns
-        -------
-        predictions : (test loss, hpix, pred)
-            test loss
-            healpix pixel indices
-            predicted number of galaxies in the pixel
-
-        see also
-        --------
-        1. https://pytorch.org/tutorials/beginner/saving_loading_models.html
-        """
-        snapshot_path = os.path.dirname(restore_path)
-        snapshots = glob(os.path.join(snapshot_path, 'snapshot_*.pth.tar'))
-        
         self.logger.info(f"Restoring parameters from {len(snapshots)} snapshots")
-        if len(snapshots) == 0:sys.exit(f'Something is wrong. there is no snapshots.')
-        
-        pred_ensemble = []
-        testloss_ensemble = []
-        for snapshot_i in snapshots:
-            test_loss_, hpix_, pred_ = super(SYSNetSnapshot, self).evaluate(dataloader, nn_structure, snapshot_i)
-            pred_ensemble.append(pred_)
-            testloss_ensemble.append(test_loss_)
-            
-        return testloss_ensemble, hpix_, torch.cat(pred_ensemble, 1)
+        if not snapshots:
+            raise ValueError('No snapshot checkpoints are available for evaluation.')
+
+        predictions, test_losses = [], []
+        for checkpoint in snapshots:
+            loss, hpix, prediction = super().evaluate(dataloader, nn_structure, checkpoint)
+            test_losses.append(loss)
+            predictions.append(prediction)
+        return test_losses, hpix, torch.cat(predictions, dim=1)
+
+
+class SYSNetSnapshot(_SnapshotEnsemble, SYSNet):
+    pass
+
 
 class SYSNetMPI(SYSNet):
     """
@@ -762,54 +747,10 @@ class SYSNetMPI(SYSNet):
             self.collector.collect_chain(train_val_losses, test_loss, pred_)
             self.collector.finish(base_losses, hpix)
 
-class SYSNetSnapshotMPI(SYSNetMPI):
-    def _init_jax_trainer(self, local_rank=0):
-        if getattr(self.config, 'backend', 'torch') == 'jax':
-            raise ValueError('The JAX backend does not support snapshot ensembles.')
-        return super()._init_jax_trainer(local_rank)
-
-    def __init__(self, *arrays, **kwargs):
-        super(SYSNetSnapshotMPI, self).__init__(*arrays, **kwargs)
-    
-    def evaluate(self, dataloader, nn_structure, restore_path):
-        """
-        Evaluates an ensemble trained neural network on the test set
-
-        parameters
-        ----------
-        dataloader :
-        nn_structure : (tuple of int)
-            i.e., (# layers, # units, # features, 1)
-        restore_path : (str)
-            path to the file to restore the weights from
+class SYSNetSnapshotMPI(_SnapshotEnsemble, SYSNetMPI):
+    pass
 
 
-        returns
-        -------
-        predictions : (test loss, hpix, pred)
-            test loss
-            healpix pixel indices
-            predicted number of galaxies in the pixel
-
-        see also
-        --------
-        1. https://pytorch.org/tutorials/beginner/saving_loading_models.html
-        """
-        snapshot_path = os.path.dirname(restore_path)
-        snapshots = glob(os.path.join(snapshot_path, 'snapshot_*.pth.tar'))
-        
-        self.logger.info(f"Restoring parameters from {len(snapshots)} snapshots")
-        if len(snapshots) == 0:sys.exit(f'Something is wrong. there is no snapshots.')
-        
-        pred_ensemble = []
-        testloss_ensemble = []
-        for snapshot_i in snapshots:
-            test_loss_, hpix_, pred_ = super(SYSNetSnapshot, self).evaluate(dataloader, nn_structure, snapshot_i)
-            pred_ensemble.append(pred_)
-            testloss_ensemble.append(test_loss_)
-            
-        return testloss_ensemble, hpix_, torch.cat(pred_ensemble, 1)
-        
 class TrainedModel:
     
     def __init__(self, model, checkpoint, nnstruct=(4, 20), num_features=17):

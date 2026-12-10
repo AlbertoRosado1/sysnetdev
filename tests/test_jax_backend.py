@@ -1,5 +1,7 @@
 import unittest
 from argparse import Namespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -39,13 +41,47 @@ class TestJAXBackend(unittest.TestCase):
                         self.assertEqual(np.asarray(actual_array).dtype, expected_tensor.numpy().dtype)
                         np.testing.assert_array_equal(actual_array, expected_tensor)
 
-    def _trainer(self, l1_alpha=-1):
-        return JAXTrainer(Namespace(
-            model='dnnp', optim='adamw', loss='pnll', l1_alpha=l1_alpha,
+    def _trainer(self, **overrides):
+        config = dict(
+            model='dnnp', optim='adamw', loss='pnll', l1_alpha=-1,
             batch_size=4, nepochs=1, find_lr=False, find_structure=False,
             find_l1=False, do_rfe=False, snapshot_ensemble=False,
             restore_model=None,
-        ))
+        )
+        return JAXTrainer(Namespace(**{**config, **overrides}))
+
+    def test_snapshot_checkpoints_follow_cosine_cycles(self):
+        trainer = self._trainer(
+            snapshot_ensemble=True, nepochs=14, scheduler='cosann',
+            scheduler_kwargs={'T_0': 2, 'T_mult': 2}, learning_rate=1e-3, eta_min=1e-5,
+        )
+        x = np.array([[1., 2.], [3., 1.], [-1., -2.], [2., -1.]], dtype=np.float32)
+        y = np.array([1., 2., 0., 3.], dtype=np.float32)
+        pixels = np.arange(4)
+        data = MyDataSet(x, y, pixels, np.ones(4, dtype=np.float32))
+        loader = torch.utils.data.DataLoader(data, batch_size=4)
+        loaders = {'train': loader, 'valid': loader, 'stats': {'x': (np.zeros(2), np.ones(2))}}
+
+        with TemporaryDirectory() as directory:
+            best_path = Path(directory) / 'best.npz'
+            # An older run may have saved checkpoints beyond this run's epochs.
+            (best_path.parent / 'snapshot_29.npz').touch()
+            model = DNNPoisson(2, 3, input_dim=2, seed=42)
+            best_loss, _, validation = trainer.train(model, loaders, best_path)
+            self.assertTrue(best_path.is_file())
+            self.assertEqual(best_loss, min(validation))
+            snapshots = trainer.snapshot_paths(best_path)
+            self.assertEqual(list(snapshots), [1, 5, 13])
+            self.assertEqual({p.name for p in best_path.parent.glob('snapshot_*.npz')},
+                             {'snapshot_1.npz', 'snapshot_5.npz', 'snapshot_13.npz', 'snapshot_29.npz'})
+            for epoch, path in snapshots.items():
+                with np.load(path) as checkpoint:
+                    self.assertEqual(checkpoint['epoch'].item(), epoch + 1)
+                    self.assertEqual(checkpoint['best_val_loss'].item(), validation[epoch])
+                loss, hpix, prediction = trainer.evaluate_checkpoint(loader, path, num_layers=2)
+                self.assertEqual(loss, validation[epoch])
+                np.testing.assert_array_equal(hpix, pixels)
+                self.assertEqual(prediction.shape, (4, 1))
 
     def _parameter_pairs(self, model, jax_layers):
         for i, (dense, layer) in enumerate(zip(model.fc, jax_layers)):

@@ -55,8 +55,8 @@ loader, seeded initialization, and baseline calculation. Both runs write
 The JAX backend supports `dnn` and `dnnp` models with AdamW, the
 `pnll` and `mse` losses, and either `cosann` or `none` scheduling.
 It saves the best validation model in `best.npz` for the pipeline's test-set
-evaluation. Training resume, hyperparameter searches, recursive feature
-elimination, and snapshot ensembles currently require PyTorch.
+evaluation. Training resume, hyperparameter searches, and recursive feature
+elimination currently require PyTorch.
 
 With `mpi4py` and a compatible MPI launcher, run four chains on two ranks
 from the `scripts` directory:
@@ -68,6 +68,18 @@ mpiexec -n 2 python app-mpi.py --backend jax --nchains 4 -o ../output/example-ja
 Each rank trains complete fold–chain pairs on a local JAX device. When several
 devices are visible to a rank, its node-local rank selects a device in round-robin
 order. Rank 0 merges the weights and metrics in fold and chain order.
+
+For JAX snapshot ensembles, use the serial or MPI ensemble scripts from
+`scripts` with the cosine scheduler and `--snapshot_ensemble`:
+
+```bash
+python appensemble.py --backend jax --snapshot_ensemble --nepochs 10 --nchains 2 -o ../output/snapshots-jax
+mpiexec -n 2 python appensemble-mpi.py --backend jax --snapshot_ensemble --nepochs 10 --nchains 2 -o ../output/snapshots-jax-mpi
+```
+
+These scripts use five-epoch cosine cycles. JAX writes a `snapshot_<epoch>.npz`
+checkpoint at the end of each cycle, with zero-based epoch indices in filenames.
+The FITS output has one column per snapshot, ordered by chain and then by epoch.
 
 Demo
 =====

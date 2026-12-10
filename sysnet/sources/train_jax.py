@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.data import DataLoader
 
-from .train import compute_baseline_losses
+from .train import compute_baseline_losses, did_restart
 
 try:
     import jax
@@ -93,7 +93,7 @@ class JAXTrainer:
     def __init__(self, config, local_rank=0):
         unsupported = [name for name in (
             'find_lr', 'find_structure', 'find_l1', 'do_rfe',
-            'snapshot_ensemble', 'restore_model',
+            'restore_model',
         ) if getattr(config, name)]
         if unsupported:
             raise ValueError(f'JAX backend does not support {", ".join(unsupported)}.')
@@ -165,12 +165,28 @@ class JAXTrainer:
         if self.config.scheduler.lower() == 'none':
             return base_lr
 
+        progress, period = self._cosine_cycle(progress)
+        minimum = self.config.eta_min
+        return minimum + (base_lr - minimum) * (1 + cos(pi * progress / period)) / 2
+
+    def _cosine_cycle(self, progress):
         period = self.config.scheduler_kwargs['T_0']
         while progress >= period:
             progress -= period
             period *= self.config.scheduler_kwargs['T_mult']
-        minimum = self.config.eta_min
-        return minimum + (base_lr - minimum) * (1 + cos(pi * progress / period)) / 2
+        return progress, period
+
+    def _snapshot_epochs(self):
+        if not self.config.snapshot_ensemble or self.config.scheduler.lower() == 'none':
+            return ()
+        # Cycle boundaries are integer epochs, so the final batch of an epoch
+        # is in the same cycle and restart window as its first batch.
+        return tuple(epoch for epoch in range(self.config.nepochs)
+                     if did_restart(*self._cosine_cycle(epoch)))
+
+    def snapshot_paths(self, checkpoint_path):
+        directory = Path(checkpoint_path).parent
+        return {epoch: directory / f'snapshot_{epoch}.npz' for epoch in self._snapshot_epochs()}
 
     def train(self, model, dataloaders, checkpoint_path):
         with jax.default_device(self.device):
@@ -185,6 +201,7 @@ class JAXTrainer:
         lr = self.config.learning_rate
         train_losses, valid_losses = [], []
         best_loss = float('inf')
+        snapshots = self.snapshot_paths(checkpoint_path)
         for epoch in range(self.config.nepochs):
             batch_losses = []
             count = 0
@@ -201,6 +218,9 @@ class JAXTrainer:
             valid_losses.append(valid_loss)
             logging.info('Epoch %d/%d train loss: %.6f valid loss: %.6f lr: %.6f',
                          epoch, self.config.nepochs - 1, train_loss, valid_loss, lr)
+            if epoch in snapshots:
+                _save_checkpoint(snapshots[epoch], params, stats, dataloaders['stats'],
+                                 epoch + 1, valid_loss)
             if valid_loss < best_loss:
                 best_loss = valid_loss
                 best_state = params, stats, epoch + 1
