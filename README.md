@@ -35,6 +35,40 @@ There are two ways.
 export PYTHONPATH=/Users/rezaie/github/sysnetdev:$PYTHONPATH
 ```
 
+Optional JAX backend
+====================
+Install the JAX extra in a Python environment supported by JAX and Optax.
+From the repository root, run the bundled example with either backend:
+
+```bash
+python -m pip install -e '.[jax]'
+cd scripts
+python -m sysnet config.yaml --backend torch -o ../output/example-torch
+python -m sysnet config.yaml --backend jax -o ../output/example-jax
+```
+
+PyTorch is the default. You can also select JAX with `backend: jax` in the
+YAML file. JAX handles training and inference and shares SYSNet's PyTorch data
+loader, seeded initialization, and baseline calculation. Both runs write
+`nn-weights.fits` and `metrics.npz` with the same schema.
+
+The JAX backend supports `dnn` and `dnnp` models with AdamW, the
+`pnll` and `mse` losses, and either `cosann` or `none` scheduling.
+It saves the best validation model in `best.npz` for the pipeline's test-set
+evaluation. Training resume, hyperparameter searches, recursive feature
+elimination, and snapshot ensembles currently require PyTorch.
+
+With `mpi4py` and a compatible MPI launcher, run four chains on two ranks
+from the `scripts` directory:
+
+```bash
+mpiexec -n 2 python app-mpi.py --backend jax --nchains 4 -o ../output/example-jax-mpi
+```
+
+Each rank trains complete fold–chain pairs on a local JAX device. When several
+devices are visible to a rank, its node-local rank selects a device in round-robin
+order. Rank 0 merges the weights and metrics in fold and chain order.
+
 Demo
 =====
 Detailed: For installation and a demo of SYSNet, check out [this demo](https://nbviewer.jupyter.org/github/mehdirezaie/sysnetdev/blob/master/notebooks/demo_decalsdr7.ipynb).
