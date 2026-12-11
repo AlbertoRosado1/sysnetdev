@@ -1,0 +1,9 @@
+backend	redshift_bin	region	job_id	seconds
+torch	0.8_1.1	N	63002973	102
+torch	0.8_1.1	S	63002973	178
+torch	1.1_1.6	N	63002973	103
+torch	1.1_1.6	S	63002973	179
+jax	0.8_1.1	N	63002974	41
+jax	0.8_1.1	S	63002974	57
+jax	1.1_1.6	N	63002974	49
+jax	1.1_1.6	S	63002974	64

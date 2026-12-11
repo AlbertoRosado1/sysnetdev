@@ -8,6 +8,11 @@ def parse_cmd_arguments(yaml_config=None):
     cf = Config(yaml_config)
     ap = ArgumentParser()
 
+    ap.add_argument('--backend',
+                    choices=('torch', 'jax'),
+                    default=cf.fetch('backend', 'torch'),
+                    help='model training and inference backend')
+
     ap.add_argument('-i', '--input_path',
                         type=str,
                         nargs='*',

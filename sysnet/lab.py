@@ -18,8 +18,6 @@ from math import floor
 from . import sources as src
 from argparse import Namespace
 
-from mpi4py import MPI
-
 import matplotlib
 matplotlib.use('Agg')
 
@@ -47,6 +45,12 @@ class SYSNet:
     config : (argparse.ArgumentParser)
         hyperparameters, some of them are command line arguments:
         ---------------------------
+            backend: (str) training and inference backend, ``torch`` (default) or ``jax``
+                JAX requires the optional ``jax`` extra. Select it with ``--backend jax``
+                or ``backend: jax`` in YAML. It supports ``dnn`` and ``dnnp`` with
+                AdamW, ``mse`` or ``pnll``, and ``cosann`` or ``none`` scheduling.
+                It requires ``batch_size >= 2`` and ``nepochs >= 1``. Restoring
+                weights for training and recursive feature elimination require PyTorch.
             input_path: (str) path to input file e.g., ../input/eBOSS.ELG.NGC.DR7.table.fits
             output_path: (str) 'root' path to outputs e.g., ../output/model_test
             restore_model: (str) name of the best model e.g., 'best'
@@ -104,6 +108,7 @@ class SYSNet:
         """
         self.t0 = time()
         self.config = config
+        self.jax_trainer = self._init_jax_trainer()
 
         log_path = os.path.join(self.config.output_path, 'train.log')
         src.set_logger(log_path, level=__logger_level__)
@@ -117,7 +122,7 @@ class SYSNet:
         self.Scheduler, self.config.scheduler_kwargs = src.init_scheduler(self.config)
         
         
-        self.config.device = src.get_device() # set the device
+        self.config.device = self.jax_trainer.device if self.jax_trainer else src.get_device()
 
         self.logger.info('# --- inputs params ---')
         for (key, value) in self.config.__dict__.items():
@@ -145,12 +150,23 @@ class SYSNet:
             self.config.output_path, 'metrics.npz')     # traing and val losses, mean & std of featuers, ..
         self.checkpoint_path_fn = lambda pid, sd: os.path.join(
             self.config.output_path, f'model_{pid}_{sd}')
+        checkpoint_name = 'best.npz' if self.jax_trainer else 'best.pth.tar'
         self.restore_path_fn = lambda pid, sd: os.path.join(
-            self.checkpoint_path_fn(pid, sd), f'best.pth.tar')
+            self.checkpoint_path_fn(pid, sd), checkpoint_name)
         self.lossfig_path_fn = lambda pid, sd: os.path.join(
             self.checkpoint_path_fn(pid, sd), f'loss_model_{pid}_{sd}.png')
         self.lrfig_path_fn = lambda pid: os.path.join(
             self.config.output_path, f'loss_vs_lr_{pid}.png')
+
+    def _init_jax_trainer(self, local_rank=0):
+        """Load the optional JAX trainer and select a device by node-local rank."""
+        backend = getattr(self.config, 'backend', 'torch')
+        if backend == 'torch':
+            return None
+        if backend != 'jax':
+            raise ValueError(f'Unknown training backend: {backend}')
+        from .sources.train_jax import JAXTrainer
+        return JAXTrainer(self.config, local_rank=local_rank)
 
     def run(self):
         """
@@ -161,6 +177,7 @@ class SYSNet:
         3. perform hyper-parameter tunning
         4. perform training and evaluation for 'nchain' times with diff. random initializations
             models are saved as .pth.tar
+            JAX instead saves the best validation checkpoint as ``best.npz``.
         5. save the metrics (stats of features & label, losses for baseline model and nn) as .npz
             and the predictions as .fits
 
@@ -187,6 +204,8 @@ class SYSNet:
             
 
             self.tune_hyperparams(dataloaders, nn_structure, partition_id)
+            if self.jax_trainer and self.config.find_lr:
+                return
 
             self.train_and_eval_chains(dataloaders, nn_structure, partition_id)  # for 'nchains' times
 
@@ -198,9 +217,16 @@ class SYSNet:
                 self.tar_models(self.config.output_path)
 
     def get_base_losses(self, dataloaders):
+        """Compute baseline losses with matching batch order in serial and MPI for JAX."""
         
         loss_fn = self.Loss(**self.config.loss_kwargs)
-        baseline_losses = src.compute_baseline_losses(dataloaders, loss_fn)
+        if self.jax_trainer:
+            # Use the same baseline sample order in serial and on every MPI rank.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(__global_seed__)
+                baseline_losses = self.jax_trainer.get_base_losses(dataloaders, loss_fn)
+        else:
+            baseline_losses = src.compute_baseline_losses(dataloaders, loss_fn)
         
         for sample, base_loss in baseline_losses.items():
             self.logger.info(f'{sample}: {base_loss:.6f}')
@@ -253,6 +279,8 @@ class SYSNet:
         """
         Train and evaluate a nn on training and validation sets
 
+        JAX starts from the same seeded PyTorch model initialization.
+
 
         parameters
         ----------
@@ -272,6 +300,11 @@ class SYSNet:
         lossfig_path = self.lossfig_path_fn(partition_id, seed)
 
         model = self.Model(*nn_structure, seed=seed)
+        if self.jax_trainer:
+            losses = self.jax_trainer.train(
+                model, dataloaders, self.restore_path_fn(partition_id, seed))
+            self.plot_losses(losses, lossfig_path)
+            return losses
         optim_kwargs = dict(lr=self.config.learning_rate, **self.config.optim_kwargs)
         optimizer = self.Optim(params=model.parameters(), **optim_kwargs)
         scheduler = self.Scheduler(optimizer, **self.config.scheduler_kwargs) if self.Scheduler is not None else None
@@ -298,6 +331,8 @@ class SYSNet:
             i.e., (# layers, # units, # features, 1)
         restore_path : (str)
             path to the file to restore the weights from
+            JAX checkpoints use the ``.npz`` extension. JAX evaluation converts
+            pixel indices and predictions to PyTorch tensors for the collector.
 
 
         returns
@@ -312,6 +347,11 @@ class SYSNet:
         1. https://pytorch.org/tutorials/beginner/saving_loading_models.html
         """
         self.logger.info(f"Restoring parameters from {restore_path}")
+
+        if self.jax_trainer:
+            loss, hpix, predictions = self.jax_trainer.evaluate_checkpoint(
+                dataloader, restore_path, nn_structure[0])
+            return loss, torch.from_numpy(hpix), torch.from_numpy(predictions)
 
         params = dict(device=self.config.device)
         model = self.Model(*nn_structure)
@@ -338,6 +378,9 @@ class SYSNet:
             1. learning rate          
             2. number of hidden layers and units
             3. L1 regularization scale
+
+        The learning-rate search supports both backends. The structure and L1
+        searches require PyTorch.
 
 
         parameters
@@ -422,6 +465,17 @@ class SYSNet:
         lrfig_path = self.lrfig_path_fn(partition_id)
         
         model = self.Model(*nn_structure)
+        if self.jax_trainer:
+            rates, losses = self.jax_trainer.find_lr(model, train_dataloader)
+            fig, ax = plt.subplots()
+            ax.plot(rates[10:-5], losses[10:-5])
+            ax.set(xscale='log', xlabel='Learning rate', ylabel='Loss')
+            fig.savefig(lrfig_path, bbox_inches='tight')
+            plt.close(fig)
+            self.logger.info('LR finder finished in %.3f sec, check out %s',
+                             time() - self.t0, lrfig_path)
+            return
+
         optimizer = self.Optim(params=model.parameters(),
                               lr=1.0e-7, **self.config.optim_kwargs)
         loss_fn = self.Loss(**self.config.loss_kwargs)
@@ -513,58 +567,60 @@ class SYSNet:
         src.tar_models(path_models, model_fmt='model_*_*', tarfile_name='models.tar.gz')
 
         
-class SYSNetSnapshot(SYSNet):
-    def __init__(self, *arrays, **kwargs):
-        super(SYSNetSnapshot, self).__init__(*arrays, **kwargs)
-    
+class _SnapshotEnsemble:
+    """Evaluate one prediction column per snapshot in serial or with MPI.
+
+    JAX requires ``snapshot_ensemble``, the cosine scheduler, and enough
+    epochs to complete a cycle. It reads ``snapshot_<epoch>.npz`` checkpoints
+    in zero-based epoch order within each chain.
+    """
+
+    def run(self):
+        if self.jax_trainer and not (self.config.no_eval or self.config.find_lr):
+            if not self.jax_trainer.snapshot_paths('best.npz'):
+                raise ValueError(
+                    'JAX snapshot evaluation requires --snapshot_ensemble, a cosine '
+                    'scheduler, and enough epochs to complete a cycle.'
+                )
+        return super().run()
+
     def evaluate(self, dataloader, nn_structure, restore_path):
-        """
-        Evaluates an ensemble trained neural network on the test set
+        """Evaluate each snapshot and return one prediction column per checkpoint."""
+        if self.jax_trainer:
+            snapshots = self.jax_trainer.snapshot_paths(restore_path).values()
+        else:
+            snapshots = glob(os.path.join(os.path.dirname(restore_path), 'snapshot_*.pth.tar'))
 
-        parameters
-        ----------
-        dataloader :
-        nn_structure : (tuple of int)
-            i.e., (# layers, # units, # features, 1)
-        restore_path : (str)
-            path to the file to restore the weights from
-
-
-        returns
-        -------
-        predictions : (test loss, hpix, pred)
-            test loss
-            healpix pixel indices
-            predicted number of galaxies in the pixel
-
-        see also
-        --------
-        1. https://pytorch.org/tutorials/beginner/saving_loading_models.html
-        """
-        snapshot_path = os.path.dirname(restore_path)
-        snapshots = glob(os.path.join(snapshot_path, 'snapshot_*.pth.tar'))
-        
         self.logger.info(f"Restoring parameters from {len(snapshots)} snapshots")
-        if len(snapshots) == 0:sys.exit(f'Something is wrong. there is no snapshots.')
-        
-        pred_ensemble = []
-        testloss_ensemble = []
-        for snapshot_i in snapshots:
-            test_loss_, hpix_, pred_ = super(SYSNetSnapshot, self).evaluate(dataloader, nn_structure, snapshot_i)
-            pred_ensemble.append(pred_)
-            testloss_ensemble.append(test_loss_)
-            
-        return testloss_ensemble, hpix_, torch.cat(pred_ensemble, 1)
+        if not snapshots:
+            raise ValueError('No snapshot checkpoints are available for evaluation.')
+
+        predictions, test_losses = [], []
+        for checkpoint in snapshots:
+            loss, hpix, prediction = super().evaluate(dataloader, nn_structure, checkpoint)
+            test_losses.append(loss)
+            predictions.append(prediction)
+        return test_losses, hpix, torch.cat(predictions, dim=1)
+
+
+class SYSNetSnapshot(_SnapshotEnsemble, SYSNet):
+    pass
+
 
 class SYSNetMPI(SYSNet):
     """
     SYSNetMPI: An MPI-enabled version of SYSNet to parallelize training across partitions and chains.
     TODO: Need to fix logging behavior. Right now only rank 0 displays and logs information,
     otherwise all ranks will compete for writing to the log file.
+
+    This class loads the optional ``mpi4py`` dependency. With JAX, the
+    node-local rank selects a visible device in round-robin order.
     """
     logger = logging.getLogger()
     
     def __init__(self, config):
+        from mpi4py import MPI
+
         self.mpicomm = MPI.COMM_WORLD
         self.rank = self.mpicomm.Get_rank()
         self.size = self.mpicomm.Get_size()
@@ -572,6 +628,12 @@ class SYSNetMPI(SYSNet):
         
         self.t0 = time()
         self.config = config
+        local_rank = 0
+        if getattr(config, 'backend', 'torch') == 'jax':
+            local_comm = self.mpicomm.Split_type(MPI.COMM_TYPE_SHARED)
+            local_rank = local_comm.Get_rank()
+            local_comm.Free()
+        self.jax_trainer = self._init_jax_trainer(local_rank)
 
         log_path = os.path.join(self.config.output_path, 'train.log')
         if self.rank == self.mpiroot:
@@ -584,7 +646,7 @@ class SYSNetMPI(SYSNet):
         self.Optim, self.config.optim_kwargs = src.init_optim(self.config.optim)
         self.Scheduler, self.config.scheduler_kwargs = src.init_scheduler(self.config)
         
-        self.config.device = src.get_device() # set the device
+        self.config.device = self.jax_trainer.device if self.jax_trainer else src.get_device()
         if self.rank == self.mpiroot:
             self.logger.info('# --- inputs params ---')
             for (key, value) in self.config.__dict__.items():
@@ -615,8 +677,9 @@ class SYSNetMPI(SYSNet):
             self.config.output_path, 'metrics.npz')     # traing and val losses, mean & std of featuers, ..
         self.checkpoint_path_fn = lambda pid, sd: os.path.join(
             self.config.output_path, f'model_{pid}_{sd}')
+        checkpoint_name = 'best.npz' if self.jax_trainer else 'best.pth.tar'
         self.restore_path_fn = lambda pid, sd: os.path.join(
-            self.checkpoint_path_fn(pid, sd), f'best.pth.tar')
+            self.checkpoint_path_fn(pid, sd), checkpoint_name)
         self.lossfig_path_fn = lambda pid, sd: os.path.join(
             self.checkpoint_path_fn(pid, sd), f'loss_model_{pid}_{sd}.png')
         self.lrfig_path_fn = lambda pid: os.path.join(
@@ -627,6 +690,11 @@ class SYSNetMPI(SYSNet):
         Run SYSNet with parallelization using MPI.
         Each rank handles a contiguous range of fold–chain pairs.
         """
+        if self.jax_trainer and self.config.find_lr:
+            if self.rank == self.mpiroot:
+                super().run()
+            return
+
         if self.config.do_rfe:
             if self.rank == self.mpiroot:
                 self.axes_from_rfe = self.run_rfe(self.config.axes)
@@ -643,6 +711,7 @@ class SYSNetMPI(SYSNet):
             self.logger.info(f'[Rank {self.rank}] Working on tasks {tasks_list[start:stop+1]}')
         temp_collector = {}
         loaded_partition = None
+        base_losses = None
         for taski in tasks_list[start:stop+1]:
             partition_id = taski // self.config.nchains
             chain_id = taski % self.config.nchains
@@ -656,6 +725,8 @@ class SYSNetMPI(SYSNet):
                                                 normalization=self.config.normalization,
                                                 axes=axes)
                 loaded_partition = partition_id
+                if self.jax_trainer:
+                    base_losses = self.get_base_losses(dataloaders)
 
             # initialize collectors
             self.collector = src.SYSNetCollector()
@@ -664,7 +735,7 @@ class SYSNetMPI(SYSNet):
                 self.logger.info(f'[Rank {self.rank}] Processing partition {partition_id}, chain {chain_id}, structure {nn_structure}')
     
             self.tune_hyperparams(dataloaders, nn_structure, partition_id)
-            self.train_and_eval_chains(dataloaders, nn_structure, partition_id, chain_id)
+            self.train_and_eval_chains(dataloaders, nn_structure, partition_id, chain_id, base_losses)
             temp_collector.update({f'{partition_id}_{chain_id}': self.collector}) # label collectors
         
         self.collectors = self.mpicomm.gather(temp_collector, root=self.mpiroot)
@@ -690,9 +761,12 @@ class SYSNetMPI(SYSNet):
             if self.config.do_tar:
                 self.tar_models(self.config.output_path)
     
-    def train_and_eval_chains(self, dataloaders, nn_structure, partition_id, chain_id):
+    def train_and_eval_chains(self, dataloaders, nn_structure, partition_id, chain_id, base_losses=None):
         """
         Train and evaluate a single chain using one MPI rank.
+
+        ``base_losses`` can supply the baseline losses already computed for
+        this partition. The JAX MPI path reuses them across chains on a rank.
         """
         np.random.seed(__global_seed__)
         seeds = np.random.randint(0, __seed_max__, size=self.config.nchains)
@@ -700,9 +774,10 @@ class SYSNetMPI(SYSNet):
 
         self.collector.start()
         # Baseline batches must have the same order regardless of rank assignment.
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(__global_seed__)
-            base_losses = self.get_base_losses(dataloaders)
+        if base_losses is None:
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(__global_seed__)
+                base_losses = self.get_base_losses(dataloaders)
 
         self.logger.info(f'[Rank {self.rank}] Training with seed {seed} for partition {partition_id}, chain {chain_id}')
         train_val_losses = self.train(dataloaders, nn_structure, seed, partition_id)
@@ -719,49 +794,10 @@ class SYSNetMPI(SYSNet):
             self.collector.collect_chain(train_val_losses, test_loss, pred_)
             self.collector.finish(base_losses, hpix)
 
-class SYSNetSnapshotMPI(SYSNetMPI):
-    def __init__(self, *arrays, **kwargs):
-        super(SYSNetSnapshotMPI, self).__init__(*arrays, **kwargs)
-    
-    def evaluate(self, dataloader, nn_structure, restore_path):
-        """
-        Evaluates an ensemble trained neural network on the test set
-
-        parameters
-        ----------
-        dataloader :
-        nn_structure : (tuple of int)
-            i.e., (# layers, # units, # features, 1)
-        restore_path : (str)
-            path to the file to restore the weights from
+class SYSNetSnapshotMPI(_SnapshotEnsemble, SYSNetMPI):
+    pass
 
 
-        returns
-        -------
-        predictions : (test loss, hpix, pred)
-            test loss
-            healpix pixel indices
-            predicted number of galaxies in the pixel
-
-        see also
-        --------
-        1. https://pytorch.org/tutorials/beginner/saving_loading_models.html
-        """
-        snapshot_path = os.path.dirname(restore_path)
-        snapshots = glob(os.path.join(snapshot_path, 'snapshot_*.pth.tar'))
-        
-        self.logger.info(f"Restoring parameters from {len(snapshots)} snapshots")
-        if len(snapshots) == 0:sys.exit(f'Something is wrong. there is no snapshots.')
-        
-        pred_ensemble = []
-        testloss_ensemble = []
-        for snapshot_i in snapshots:
-            test_loss_, hpix_, pred_ = super(SYSNetSnapshot, self).evaluate(dataloader, nn_structure, snapshot_i)
-            pred_ensemble.append(pred_)
-            testloss_ensemble.append(test_loss_)
-            
-        return testloss_ensemble, hpix_, torch.cat(pred_ensemble, 1)
-        
 class TrainedModel:
     
     def __init__(self, model, checkpoint, nnstruct=(4, 20), num_features=17):

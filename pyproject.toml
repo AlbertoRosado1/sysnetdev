@@ -15,5 +15,8 @@ classifiers = ["Programming Language :: Python :: 3"]
 [project.scripts]
 sysnet-app = "sysnet.__main__:main"
 
+[project.optional-dependencies]
+jax = ["jax>=0.4.27,<0.5", "optax>=0.2.2,<0.3"]
+
 [tool.setuptools]
 packages = ["sysnet", "sysnet.sources"]

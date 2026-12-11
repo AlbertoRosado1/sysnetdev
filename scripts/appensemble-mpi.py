@@ -17,5 +17,6 @@ if __name__ == '__main__':
 
     config = sysnet.parse_cmd_arguments('config.yaml')
     pipeline = sysnet.SYSNetSnapshotMPI(config)
-    pipeline.config.scheduler_kwargs.update(T_0=5, T_mult=1)  # FIXME: it does not show up in the log!
+    if pipeline.config.scheduler_kwargs is not None:
+        pipeline.config.scheduler_kwargs.update(T_0=5, T_mult=1)  # FIXME: it does not show up in the log!
     pipeline.run()
