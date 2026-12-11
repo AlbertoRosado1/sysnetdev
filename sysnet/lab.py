@@ -204,6 +204,8 @@ class SYSNet:
             
 
             self.tune_hyperparams(dataloaders, nn_structure, partition_id)
+            if self.jax_trainer and self.config.find_lr:
+                return
 
             self.train_and_eval_chains(dataloaders, nn_structure, partition_id)  # for 'nchains' times
 
@@ -377,8 +379,8 @@ class SYSNet:
             2. number of hidden layers and units
             3. L1 regularization scale
 
-        These searches require PyTorch. JAX rejects the corresponding options
-        at initialization.
+        The learning-rate search supports both backends. The structure and L1
+        searches require PyTorch.
 
 
         parameters
@@ -463,6 +465,17 @@ class SYSNet:
         lrfig_path = self.lrfig_path_fn(partition_id)
         
         model = self.Model(*nn_structure)
+        if self.jax_trainer:
+            rates, losses = self.jax_trainer.find_lr(model, train_dataloader)
+            fig, ax = plt.subplots()
+            ax.plot(rates[10:-5], losses[10:-5])
+            ax.set(xscale='log', xlabel='Learning rate', ylabel='Loss')
+            fig.savefig(lrfig_path, bbox_inches='tight')
+            plt.close(fig)
+            self.logger.info('LR finder finished in %.3f sec, check out %s',
+                             time() - self.t0, lrfig_path)
+            return
+
         optimizer = self.Optim(params=model.parameters(),
                               lr=1.0e-7, **self.config.optim_kwargs)
         loss_fn = self.Loss(**self.config.loss_kwargs)
@@ -563,7 +576,7 @@ class _SnapshotEnsemble:
     """
 
     def run(self):
-        if self.jax_trainer and not self.config.no_eval:
+        if self.jax_trainer and not (self.config.no_eval or self.config.find_lr):
             if not self.jax_trainer.snapshot_paths('best.npz'):
                 raise ValueError(
                     'JAX snapshot evaluation requires --snapshot_ensemble, a cosine '
@@ -677,6 +690,11 @@ class SYSNetMPI(SYSNet):
         Run SYSNet with parallelization using MPI.
         Each rank handles a contiguous range of fold–chain pairs.
         """
+        if self.jax_trainer and self.config.find_lr:
+            if self.rank == self.mpiroot:
+                super().run()
+            return
+
         if self.config.do_rfe:
             if self.rank == self.mpiroot:
                 self.axes_from_rfe = self.run_rfe(self.config.axes)

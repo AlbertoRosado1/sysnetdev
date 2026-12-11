@@ -2,11 +2,13 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from sysnet.sources.io import MyDataLoader, MyDataSet
+from sysnet.sources.lr_finder import LRFinder
 from sysnet.sources.models import DNNPoisson
 from sysnet.sources.train import evaluate, train
 
@@ -146,6 +148,44 @@ class TestJAXBackend(unittest.TestCase):
             restore_model=None,
         )
         return JAXTrainer(Namespace(**{**config, **overrides}))
+
+    def test_learning_rate_sweep_matches_legacy_finder(self):
+        trainer = self._trainer(find_lr=True, loss='mse', l1_alpha=0.2)
+        x = np.arange(12, dtype=np.float32).reshape(6, 2) / 6
+        target = np.arange(6, dtype=np.float32) / 3
+        fpix = np.linspace(0.3, 1.0, 6, dtype=np.float32)
+        data = MyDataSet(x, target, np.arange(6), fpix)
+        loader = torch.utils.data.DataLoader(data, batch_size=4)
+        model = DNNPoisson(2, 3, input_dim=2, seed=42)
+        reference = DNNPoisson(2, 3, input_dim=2, seed=42)
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=1e-7, weight_decay=0)
+        torch_finder = LRFinder(reference, optimizer, torch.nn.MSELoss(reduction='none'))
+        torch_finder.range_test(loader, end_lr=1, num_iter=300)
+
+        rates, losses = trainer.find_lr(model, loader)
+
+        np.testing.assert_array_equal(rates, torch_finder.history['lr'])
+        self.assertGreaterEqual(len(losses), 8)
+        np.testing.assert_allclose(losses[:8], torch_finder.history['loss'][:8], rtol=1e-6)
+        initial = DNNPoisson(2, 3, input_dim=2, seed=42).state_dict()
+        for name, value in model.state_dict().items():
+            torch.testing.assert_close(value, initial[name], rtol=0, atol=0)
+
+    def test_learning_rate_sweep_stops_on_divergence(self):
+        trainer = self._trainer(find_lr=True)
+        data = MyDataSet(np.ones((4, 2)), np.ones(4), np.arange(4), np.ones(4))
+        loader = torch.utils.data.DataLoader(data, batch_size=4)
+        model = DNNPoisson(2, 3, input_dim=2, seed=42)
+
+        for batch_losses, expected in (([4, 4, 400], [4, 4, 23.8]), ([-4], [-4])):
+            with self.subTest(batch_losses=batch_losses):
+                with patch.object(trainer, 'train_step', side_effect=[
+                    (None, None, None, loss) for loss in batch_losses
+                ]) as train_step:
+                    rates, losses = trainer.find_lr(model, loader)
+                self.assertEqual(train_step.call_count, len(batch_losses))
+                self.assertEqual(len(rates), len(expected))
+                np.testing.assert_allclose(losses, expected)
 
     def test_snapshot_checkpoints_follow_cosine_cycles(self):
         trainer = self._trainer(

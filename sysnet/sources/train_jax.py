@@ -92,7 +92,7 @@ def _save_checkpoint(path, params, stats, data_stats, epoch, best_loss):
 class JAXTrainer:
     def __init__(self, config, local_rank=0):
         unsupported = [name for name in (
-            'find_lr', 'find_structure', 'find_l1', 'do_rfe',
+            'find_structure', 'find_l1', 'do_rfe',
             'restore_model',
         ) if getattr(config, name)]
         if unsupported:
@@ -117,16 +117,20 @@ class JAXTrainer:
                 output = jax.nn.softplus(output)
             return output, new_stats
 
-        def data_loss(output, target, fpix):
-            rate = output * fpix
+        def pixel_loss(rate, target):
             if poisson:
-                per_pixel = rate - target * jnp.log(rate + 1e-8)
-            else:
-                per_pixel = (rate - target) ** 2
-            return (per_pixel * fpix).sum()
+                return rate - target * jnp.log(rate + 1e-8)
+            return (rate - target) ** 2
+
+        def data_loss(output, target, fpix):
+            return (pixel_loss(output * fpix, target) * fpix).sum()
 
         def objective(params, stats, x, target, fpix):
             output, new_stats = predict(params, stats, x, training=True)
+            if fpix is None:
+                # The legacy finder uses the batch sum without pixel weights or L1.
+                loss = pixel_loss(output, target).sum()
+                return loss, (loss, new_stats, output)
             loss = data_loss(output, target, fpix)
             objective_loss = loss
             if l1_alpha > 0:
@@ -187,6 +191,43 @@ class JAXTrainer:
     def snapshot_paths(self, checkpoint_path):
         directory = Path(checkpoint_path).parent
         return {epoch: directory / f'snapshot_{epoch}.npz' for epoch in self._snapshot_epochs()}
+
+    def find_lr(self, model, loader):
+        """Run the legacy exponential range test with JAX updates."""
+        train_loader = _batched_loader(loader)
+        if not len(train_loader):
+            raise ValueError('The training split must contain at least one usable batch.')
+
+        rates, losses = [], []
+        start_lr, end_lr, num_iter = 1e-7, 1.0, 300
+        lr_ratio = end_lr / start_lr
+        with jax.default_device(self.device):
+            params, stats = _initial_state(model)
+            opt_state = self.optimizer.init(params)
+            batches = iter(train_loader)
+            for step in range(1, num_iter + 1):
+                batch = next(batches, None)
+                if batch is None:
+                    batches = iter(train_loader)
+                    batch = next(batches)
+                x, target, _, _ = batch
+                lr = start_lr * lr_ratio ** (step / num_iter)
+                params, stats, opt_state, loss = self.train_step(
+                    params, stats, opt_state, x, target, None, np.float32(lr))
+                loss = float(loss)
+                if losses:
+                    loss = 0.05 * loss + 0.95 * losses[-1]
+                    best_loss = min(best_loss, loss)
+                else:
+                    best_loss = loss
+                # The legacy history records the rate after stepping the scheduler.
+                rates.append(start_lr * lr_ratio ** ((step + 1) / num_iter))
+                losses.append(loss)
+                if loss > 5 * best_loss:
+                    logging.info('Stopping learning-rate sweep at %.3g due to rising loss.', lr)
+                    break
+
+        return rates, losses
 
     def train(self, model, dataloaders, checkpoint_path):
         with jax.default_device(self.device):

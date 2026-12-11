@@ -55,8 +55,22 @@ loader, seeded initialization, and baseline calculation. Both runs write
 The JAX backend supports `dnn` and `dnnp` models with AdamW, the
 `pnll` and `mse` losses, and either `cosann` or `none` scheduling.
 It saves the best validation model in `best.npz` for the pipeline's test-set
-evaluation. Training resume, hyperparameter searches, and recursive feature
+evaluation. Training resume, structure and L1 searches, and recursive feature
 elimination currently require PyTorch.
+
+Run the JAX learning-rate finder from `scripts/` with `--find_lr` or set
+`find_lr: true` in YAML:
+
+```bash
+python -m sysnet config.yaml --backend jax --find_lr -o ../output/example-jax-lr
+```
+
+The finder sweeps from `1e-7` to `1` over at most 300 training batches on the
+first partition. It follows the PyTorch finder's unweighted batch-loss sum,
+smoothing, divergence threshold, and plot trimming. It writes
+`loss_vs_lr_0.png` and exits.
+For MPI runs, rank 0 performs the sweep. Use the curve to choose a
+`learning_rate` for a separate training run with `find_lr` disabled.
 
 With `mpi4py` and a compatible MPI launcher, run four chains on two ranks
 from the `scripts` directory:
