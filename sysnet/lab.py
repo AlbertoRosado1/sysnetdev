@@ -45,6 +45,12 @@ class SYSNet:
     config : (argparse.ArgumentParser)
         hyperparameters, some of them are command line arguments:
         ---------------------------
+            backend: (str) training and inference backend, ``torch`` (default) or ``jax``
+                JAX requires the optional ``jax`` extra. Select it with ``--backend jax``
+                or ``backend: jax`` in YAML. It supports ``dnn`` and ``dnnp`` with
+                AdamW, ``mse`` or ``pnll``, and ``cosann`` or ``none`` scheduling.
+                It requires ``batch_size >= 2`` and ``nepochs >= 1``. Restoring
+                weights for training and recursive feature elimination require PyTorch.
             input_path: (str) path to input file e.g., ../input/eBOSS.ELG.NGC.DR7.table.fits
             output_path: (str) 'root' path to outputs e.g., ../output/model_test
             restore_model: (str) name of the best model e.g., 'best'
@@ -153,6 +159,7 @@ class SYSNet:
             self.config.output_path, f'loss_vs_lr_{pid}.png')
 
     def _init_jax_trainer(self, local_rank=0):
+        """Load the optional JAX trainer and select a device by node-local rank."""
         backend = getattr(self.config, 'backend', 'torch')
         if backend == 'torch':
             return None
@@ -170,6 +177,7 @@ class SYSNet:
         3. perform hyper-parameter tunning
         4. perform training and evaluation for 'nchain' times with diff. random initializations
             models are saved as .pth.tar
+            JAX instead saves the best validation checkpoint as ``best.npz``.
         5. save the metrics (stats of features & label, losses for baseline model and nn) as .npz
             and the predictions as .fits
 
@@ -207,6 +215,7 @@ class SYSNet:
                 self.tar_models(self.config.output_path)
 
     def get_base_losses(self, dataloaders):
+        """Compute baseline losses with matching batch order in serial and MPI for JAX."""
         
         loss_fn = self.Loss(**self.config.loss_kwargs)
         if self.jax_trainer:
@@ -268,6 +277,8 @@ class SYSNet:
         """
         Train and evaluate a nn on training and validation sets
 
+        JAX starts from the same seeded PyTorch model initialization.
+
 
         parameters
         ----------
@@ -318,6 +329,8 @@ class SYSNet:
             i.e., (# layers, # units, # features, 1)
         restore_path : (str)
             path to the file to restore the weights from
+            JAX checkpoints use the ``.npz`` extension. JAX evaluation converts
+            pixel indices and predictions to PyTorch tensors for the collector.
 
 
         returns
@@ -363,6 +376,9 @@ class SYSNet:
             1. learning rate          
             2. number of hidden layers and units
             3. L1 regularization scale
+
+        These searches require PyTorch. JAX rejects the corresponding options
+        at initialization.
 
 
         parameters
@@ -539,6 +555,13 @@ class SYSNet:
 
         
 class _SnapshotEnsemble:
+    """Evaluate one prediction column per snapshot in serial or with MPI.
+
+    JAX requires ``snapshot_ensemble``, the cosine scheduler, and enough
+    epochs to complete a cycle. It reads ``snapshot_<epoch>.npz`` checkpoints
+    in zero-based epoch order within each chain.
+    """
+
     def run(self):
         if self.jax_trainer and not self.config.no_eval:
             if not self.jax_trainer.snapshot_paths('best.npz'):
@@ -576,6 +599,9 @@ class SYSNetMPI(SYSNet):
     SYSNetMPI: An MPI-enabled version of SYSNet to parallelize training across partitions and chains.
     TODO: Need to fix logging behavior. Right now only rank 0 displays and logs information,
     otherwise all ranks will compete for writing to the log file.
+
+    This class loads the optional ``mpi4py`` dependency. With JAX, the
+    node-local rank selects a visible device in round-robin order.
     """
     logger = logging.getLogger()
     
@@ -720,6 +746,9 @@ class SYSNetMPI(SYSNet):
     def train_and_eval_chains(self, dataloaders, nn_structure, partition_id, chain_id, base_losses=None):
         """
         Train and evaluate a single chain using one MPI rank.
+
+        ``base_losses`` can supply the baseline losses already computed for
+        this partition. The JAX MPI path reuses them across chains on a rank.
         """
         np.random.seed(__global_seed__)
         seeds = np.random.randint(0, __seed_max__, size=self.config.nchains)
