@@ -81,6 +81,29 @@ These scripts use five-epoch cosine cycles. JAX writes a `snapshot_<epoch>.npz`
 checkpoint at the end of each cycle, with zero-based epoch indices in filenames.
 The FITS output has one column per snapshot, ordered by chain and then by epoch.
 
+DESI DR1: four pairs on one CPU node
+=====================================
+
+For the DESI DR1 ELG comparison, `scripts/desi-dr1-one-node.sh` launches the
+North and South samples in both redshift bins concurrently. Each sample uses
+25 MPI ranks, two logical CPUs per rank, and a 100G Slurm memory reservation.
+From an MPI-enabled environment on Perlmutter, request one CPU node and run one
+backend at a time with a fresh `$SCRATCH` output directory:
+
+```bash
+salloc -C cpu -q interactive -N 1 -n 100 -c 2 -t 04:00:00
+run_dir=$(mktemp -d "$SCRATCH/sysnet-one-node.XXXXXXXX")
+bash scripts/desi-dr1-one-node.sh torch "$run_dir"
+# In a separate allocation, use `jax` with another fresh directory.
+```
+
+The launcher checks the MPI communicator and verifies each FITS and metrics
+output. The sample directories and `timings.tsv` are under `$run_dir/torch` or
+`$run_dir/jax`. The completed one-node comparison and observed wall times are
+in `notebooks/target_density_one_node_parallel_comparison.ipynb`; a copy is in
+`jax-validation/`. That notebook points to the specific benchmark outputs in
+`$SCRATCH`, so update its two root paths if those outputs move or are purged.
+
 Demo
 =====
 Detailed: For installation and a demo of SYSNet, check out [this demo](https://nbviewer.jupyter.org/github/mehdirezaie/sysnetdev/blob/master/notebooks/demo_decalsdr7.ipynb).

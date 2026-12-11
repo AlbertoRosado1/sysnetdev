@@ -13,3 +13,10 @@ Run all cells to display and save a separate relative-density plot and per-featu
 The notebook averages the five prediction columns, selects common valid HEALPix pixels, and applies the same quantile bins and RMS calculation as the original notebook in `notebooks/`. The prepared catalog labels are weighted counts, so the Poisson band uses them as an illustrative proxy. `metrics.npz` is omitted because the notebook does not read it. Precomputed plots and RMS tables for all four samples are in `results/`.
 
 The notebook's timing table reads `timings.tsv` and defines JAX speedup as PyTorch wall time divided by JAX wall time. Across the four catalogs, PyTorch took 562 seconds and JAX took 211 seconds, a **2.66× speedup** (62.5% less summed wall time). The two allocations ran concurrently; each backend processed its four catalogs in sequence.
+
+The separate `target_density_one_node_parallel_comparison.ipynb` records the
+2026-12-11 four-step one-node benchmark, its density analysis, and wall-time
+comparison with the sequential runs. It is an exact copy of the notebook in
+`notebooks/`. It reads the benchmark predictions from `$SCRATCH` rather than
+the bundled `data/` directory, so update its Torch and JAX root paths if those
+scratch outputs move or are purged.
