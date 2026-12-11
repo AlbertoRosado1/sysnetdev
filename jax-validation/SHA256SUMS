@@ -1,0 +1,12 @@
+cd517eb19490d72c68d751764a13affaf47d1e637ebf8a718ff4b21f3270b9d8  data/catalogs/prep_ELG_LOPnotqso0.8_1.1_N.fits
+30149909b2e1582632169b663f90837dc3e0c890b506d4e57dfd808439bff94a  data/catalogs/prep_ELG_LOPnotqso0.8_1.1_S.fits
+3a309c7ed5cfbbac88bd60731c32a98372798efa096eababc38bdda6f7e81667  data/catalogs/prep_ELG_LOPnotqso1.1_1.6_N.fits
+fbafcf37643c9b59ed51525ceb7ff2ef815d209954263b13400c93231e75dfb0  data/catalogs/prep_ELG_LOPnotqso1.1_1.6_S.fits
+00ee290473d86c9a753133f72efcfc45aee6f2e0711e007dae08d57c6debce01  data/predictions/jax/0.8_1.1_N/nn-weights.fits
+d27a208fdf4c102b3bb12121ffc98f2526a74a06307fde6b8d3450d68166f9b3  data/predictions/jax/0.8_1.1_S/nn-weights.fits
+758d380542073de5dcef66d4006f2a73b03f7cdbd21bd1d45ed91b0eafae92ac  data/predictions/jax/1.1_1.6_N/nn-weights.fits
+df12167c0cd2ff04487ae50927d4a267b0e32b2fa1ec03991c4d2a5fdf25ff04  data/predictions/jax/1.1_1.6_S/nn-weights.fits
+7ec7c414a1ca2f58edf5afb2cf028178021f9dc80bc6aa5e847f9cf030054ab9  data/predictions/torch/0.8_1.1_N/nn-weights.fits
+0a61ee6e077f8cea12973003d6c90d3a407bf24b6be84642b3269ef7dc49e573  data/predictions/torch/0.8_1.1_S/nn-weights.fits
+b926da17556f2a4822b5fba383d0f0d159bab8207dcee7fc5b6305c437c6523a  data/predictions/torch/1.1_1.6_N/nn-weights.fits
+539a7e213ad632d440b4cea44a6f58069b499fe41751d2f3f75e29a3ab8fea4f  data/predictions/torch/1.1_1.6_S/nn-weights.fits

@@ -3,6 +3,7 @@ input/001/
 __pycache__
 *.pyc
 *.fits
+!jax-validation/data/**/*.fits
 *.tar
 *.log
 *.npz
