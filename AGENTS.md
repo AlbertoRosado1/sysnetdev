@@ -47,6 +47,10 @@ Use `--backend jax` to exercise the JAX path. For MPI changes, use `mpiexec -n 2
 - For shared pipeline changes, preserve seeded initialization, data split and sample ordering, and batch handling. Check both backends when changing shared loading, losses, or evaluation.
 - Preserve the schemas of `nn-weights.fits` and `metrics.npz` and the ordering of folds, chains, and snapshot epochs where applicable. Check the serial and MPI paths when modifying aggregation.
 - Update the README or `scripts/config.yaml` when changing public options or the documented example. Keep generated checkpoints, plots, logs, and benchmark results out of unrelated changes.
+- When documenting a code change, preserve existing docstrings and add
+  only what readers need to understand the new options or behavior.
+  Edit existing wording only where the change makes it inaccurate or
+  the user asks for a rewrite.
 
 ## Scientific changes and validation
 
