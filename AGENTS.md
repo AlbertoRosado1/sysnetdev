@@ -56,5 +56,7 @@ Use `--backend jax` to exercise the JAX path. For MPI changes, use `mpiexec -n 2
 ## Approvals and workspace
 
 - Inspect the working tree before editing and preserve existing user changes, including untracked experiment outputs.
+- Give every commit a descriptive subject and a non-empty body that explains the change. Include validation results when relevant.
+- End each commit Codex contributes to with a blank line followed by `Co-Authored-By: OpenAI Codex (<model name>)`, using the model that contributed to the commit. If the model name is unknown, use `Co-Authored-By: OpenAI Codex`.
 - Get explicit approval before pushing, merging, or creating a pull request.
 - Get explicit approval before submitting HPC jobs, modifying shared environments (including installing dependencies there), or deleting or overwriting existing scientific outputs. Install local dependencies in an isolated environment.
